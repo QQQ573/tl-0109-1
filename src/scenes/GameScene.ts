@@ -1,6 +1,9 @@
 import Phaser from 'phaser';
 import { GAME_WIDTH, GAME_HEIGHT, ItemCategory, ItemDef, ProcessedItem } from '../types';
 import { LEVELS } from '../data/levels';
+import { ZoneDef, ZONE_LABELS, buildZones, redrawZones, resetZones, findDroppedZone } from '../game/dropZones';
+import { generateItemQueue } from '../game/itemQueue';
+import { buildConfusionRanking } from '../game/resultStats';
 
 interface LuggageItem extends Phaser.GameObjects.Container {
   itemDef: ItemDef;
@@ -9,18 +12,6 @@ interface LuggageItem extends Phaser.GameObjects.Container {
   dragStartY: number;
   bobTween?: Phaser.Tweens.Tween;
 }
-
-const ZONE_COLORS: Record<ItemCategory, number> = {
-  allowed: 0x27ae60,
-  inspect: 0xf39c12,
-  prohibited: 0xe74c3c,
-};
-
-const ZONE_LABELS: Record<ItemCategory, string> = {
-  allowed: '✅ 可入营',
-  inspect: '🔍 需开箱',
-  prohibited: '🚫 禁止携带',
-};
 
 export class GameScene extends Phaser.Scene {
   private levelIndex: number = 0;
@@ -36,7 +27,7 @@ export class GameScene extends Phaser.Scene {
   private levelStartTime: number = 0;
   private conveyorBelt!: Phaser.GameObjects.Graphics;
   private conveyorArrows!: Phaser.GameObjects.Graphics;
-  private zones: { category: ItemCategory; x: number; y: number; w: number; h: number; graphics: Phaser.GameObjects.Graphics }[] = [];
+  private zones: ZoneDef[] = [];
   private scoreText!: Phaser.GameObjects.Text;
   private countText!: Phaser.GameObjects.Text;
   private timerText!: Phaser.GameObjects.Text;
@@ -84,11 +75,11 @@ export class GameScene extends Phaser.Scene {
       this.cameras.main.setBackgroundColor('#0a0a1a');
 
       this.buildConveyorBelt();
-      this.buildZones();
+      this.zones = buildZones(this);
       this.buildHUD();
       this.buildRuleHint(level);
 
-      this.itemQueue = this.generateItemQueue(level);
+      this.itemQueue = generateItemQueue(level, this.targetCount);
       console.log('GameScene created, queue length:', this.itemQueue.length);
 
       this.time.addEvent({
@@ -187,36 +178,6 @@ export class GameScene extends Phaser.Scene {
     }
   }
 
-  private buildZones() {
-    const zoneW = 240;
-    const zoneH = 160;
-    const zoneY = GAME_HEIGHT - zoneH - 60;
-    const gap = 40;
-    const totalW = zoneW * 3 + gap * 2;
-    const startX = (GAME_WIDTH - totalW) / 2;
-
-    const categories: ItemCategory[] = ['allowed', 'inspect', 'prohibited'];
-    categories.forEach((cat, i) => {
-      const x = startX + i * (zoneW + gap);
-      const g = this.add.graphics();
-
-      g.fillStyle(ZONE_COLORS[cat], 0.15);
-      g.fillRoundedRect(x, zoneY, zoneW, zoneH, 12);
-      g.lineStyle(3, ZONE_COLORS[cat], 0.7);
-      g.strokeRoundedRect(x, zoneY, zoneW, zoneH, 12);
-
-      const label = this.add.text(x + zoneW / 2, zoneY + 20, ZONE_LABELS[cat], {
-        fontSize: '20px',
-        fontFamily: 'Arial, sans-serif',
-        color: Phaser.Display.Color.IntegerToColor(ZONE_COLORS[cat]).rgba,
-        fontStyle: 'bold',
-      });
-      label.setOrigin(0.5);
-
-      this.zones.push({ category: cat, x, y: zoneY, w: zoneW, h: zoneH, graphics: g });
-    });
-  }
-
   private buildHUD() {
     this.scoreText = this.add.text(20, GAME_HEIGHT - 30, '🛡 安全分: 100', {
       fontSize: '18px',
@@ -268,44 +229,6 @@ export class GameScene extends Phaser.Scene {
     });
     this.ruleHintText.setOrigin(1, 0);
     this.ruleHintText.setText(level.rules.join('\n'));
-  }
-
-  private safeShuffle<T>(array: T[]): T[] {
-    try {
-      if (Phaser.Utils && Phaser.Utils.Array && typeof Phaser.Utils.Array.Shuffle === 'function') {
-        const copy = [...array];
-        Phaser.Utils.Array.Shuffle(copy);
-        return copy;
-      }
-    } catch (e) {
-      console.warn('Phaser shuffle failed, using fallback:', e);
-    }
-    const copy = [...array];
-    for (let i = copy.length - 1; i > 0; i--) {
-      const j = Math.floor(Math.random() * (i + 1));
-      [copy[i], copy[j]] = [copy[j], copy[i]];
-    }
-    return copy;
-  }
-
-  private generateItemQueue(level: typeof LEVELS[0]): ItemDef[] {
-    const items = [...level.items];
-    const distractorCount = Math.floor(this.targetCount * level.distractorRatio);
-    const normalCount = this.targetCount - distractorCount;
-
-    const shuffled = this.safeShuffle(items);
-    const queue: ItemDef[] = [];
-
-    for (let i = 0; i < normalCount && i < shuffled.length; i++) {
-      queue.push(shuffled[i]);
-    }
-
-    const distractorItems = this.safeShuffle([...level.items]);
-    for (let i = 0; i < distractorCount; i++) {
-      queue.push(distractorItems[i % distractorItems.length]);
-    }
-
-    return this.safeShuffle(queue);
   }
 
   private spawnNextItem() {
@@ -374,35 +297,13 @@ export class GameScene extends Phaser.Scene {
             container.on('drag', (_pointer: Phaser.Input.Pointer, dragX: number, dragY: number) => {
               container.x = dragX;
               container.y = dragY;
-
-              this.zones.forEach(zone => {
-                if (!zone.graphics || zone.graphics.active === false) return;
-                const inZone = this.isInZone(container.x, container.y, zone);
-                zone.graphics.clear();
-                zone.graphics.fillStyle(ZONE_COLORS[zone.category], inZone ? 0.35 : 0.15);
-                zone.graphics.fillRoundedRect(zone.x, zone.y, zone.w, zone.h, 12);
-                zone.graphics.lineStyle(3, ZONE_COLORS[zone.category], inZone ? 1 : 0.7);
-                zone.graphics.strokeRoundedRect(zone.x, zone.y, zone.w, zone.h, 12);
-              });
+              redrawZones(this.zones, container.x, container.y);
             });
 
             container.on('dragend', () => {
-              this.zones.forEach(zone => {
-                if (!zone.graphics || zone.graphics.active === false) return;
-                zone.graphics.clear();
-                zone.graphics.fillStyle(ZONE_COLORS[zone.category], 0.15);
-                zone.graphics.fillRoundedRect(zone.x, zone.y, zone.w, zone.h, 12);
-                zone.graphics.lineStyle(3, ZONE_COLORS[zone.category], 0.7);
-                zone.graphics.strokeRoundedRect(zone.x, zone.y, zone.w, zone.h, 12);
-              });
+              resetZones(this.zones);
 
-              let droppedZone: ItemCategory | null = null;
-              for (const zone of this.zones) {
-                if (this.isInZone(container.x, container.y, zone)) {
-                  droppedZone = zone.category;
-                  break;
-                }
-              }
+              const droppedZone = findDroppedZone(this.zones, container.x, container.y);
 
               if (droppedZone !== null) {
                 this.processItem(container, droppedZone);
@@ -509,10 +410,6 @@ export class GameScene extends Phaser.Scene {
         break;
       }
     }
-  }
-
-  private isInZone(x: number, y: number, zone: { x: number; y: number; w: number; h: number }): boolean {
-    return x >= zone.x && x <= zone.x + zone.w && y >= zone.y && y <= zone.y + zone.h;
   }
 
   private processItem(item: LuggageItem, assignedCategory: ItemCategory) {
@@ -730,39 +627,12 @@ export class GameScene extends Phaser.Scene {
     if (this.finished) return;
     this.finished = true;
 
-    const level = LEVELS[this.levelIndex];
     const totalItems = this.processedItems;
     const averageTime = totalItems.length > 0
       ? totalItems.reduce((sum, i) => sum + i.timeSeconds, 0) / totalItems.length
       : 0;
 
-    const mistakeMap = new Map<string, Map<string, number>>();
-    totalItems.filter(i => !i.correct).forEach(i => {
-      const label = i.def.label;
-      const mistake = ZONE_LABELS[i.assignedCategory];
-      if (!mistakeMap.has(label)) {
-        mistakeMap.set(label, new Map());
-      }
-      const catMap = mistakeMap.get(label)!;
-      catMap.set(mistake, (catMap.get(mistake) || 0) + 1);
-    });
-
-    const confusionRanking = Array.from(mistakeMap.entries())
-      .map(([label, mistakes]) => {
-        let total = 0;
-        let mostCommon = '';
-        let mostCommonCount = 0;
-        mistakes.forEach((count, mistake) => {
-          total += count;
-          if (count > mostCommonCount) {
-            mostCommonCount = count;
-            mostCommon = mistake;
-          }
-        });
-        return { itemLabel: label, timesMisclassified: total, commonMistake: mostCommon };
-      })
-      .sort((a, b) => b.timesMisclassified - a.timesMisclassified)
-      .slice(0, 5);
+    const confusionRanking = buildConfusionRanking(totalItems);
 
     this.scene.start('ResultsScene', {
       levelIndex: this.levelIndex,
